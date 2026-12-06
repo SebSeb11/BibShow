@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Startnummern-Scanner (Lokal)</title>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #fff; text-align: center; }
+    .controls { padding: 12px; background: #1e1e1e; display: flex; flex-direction: column; gap: 8px; }
+    .camera-box { position: relative; width: 100%; max-width: 500px; margin: 0 auto; }
+    video { width: 100%; display: block; }
+    .target-frame {
+      position: absolute; top: 35%; left: 20%; width: 60%; height: 30%;
+      border: 3px solid #00e676; border-radius: 8px; box-sizing: border-box;
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+    }
+    .result-card {
+      padding: 20px; margin: 12px; border-radius: 12px; background: #222;
+      min-height: 90px; display: flex; flex-direction: column; justify-content: center;
+    }
+    .bib { font-size: 1.4rem; color: #aaa; }
+    .name { font-size: 2.2rem; font-weight: bold; color: #00e676; margin-top: 4px; }
+    .status { font-size: 0.85rem; color: #888; }
+  </style>
+</head>
+<body>
+
+  <div class="controls">
+    <input type="file" id="csvInput" accept=".csv,.txt" />
+    <div class="status" id="status">Bitte CSV-Datei laden (Format: Startnummer;Name)</div>
+  </div>
+
+  <div class="camera-box">
+    <video id="video" autoplay playsinline></video>
+    <div class="target-frame"></div>
+  </div>
+
+  <div class="result-card">
+    <div class="bib" id="bibOutput">Keine Nummer erkannt</div>
+    <div class="name" id="nameOutput">—</div>
+  </div>
+
+  <canvas id="canvas" style="display:none;"></canvas>
+
+  <script>
+    let startliste = new Map();
+    let worker = null;
+
+    // 1. CSV einlesen (unterstützt ; und , als Trennzeichen)
+    document.getElementById('csvInput').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const text = await file.text();
+      startliste.clear();
+
+      text.split(/\r?\n/).forEach(line => {
+        const parts = line.split(/[;,]/).map(s => s.trim().replace(/^"|"$/g, ''));
+        if (parts.length >= 2 && parts[0]) {
+          startliste.set(parts[0], parts.slice(1).join(' '));
+        }
+      });
+
+      document.getElementById('status').textContent = `${startliste.size} Teilnehmer lokal geladen.`;
+    });
+
+    // 2. Kamera & OCR starten
+    async function init() {
+      const video = document.getElementById('video');
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' }
+      });
+      video.srcObject = stream;
+
+      worker = await Tesseract.createWorker('eng');
+      await worker.setParameters({
+        tessedit_char_whitelist: '0123456789'
+      });
+
+      scanLoop();
+    }
+
+    // 3. Ausschnitt im Zielrahmen auslesen
+    async function scanLoop() {
+      const video = document.getElementById('video');
+      const canvas = document.getElementById('canvas');
+      const ctx = canvas.getContext('2d');
+
+      if (video.readyState === video.HAVE_ENOUGH_DATA && worker) {
+        const sx = video.videoWidth * 0.2;
+        const sy = video.videoHeight * 0.35;
+        const sw = video.videoWidth * 0.6;
+        const sh = video.videoHeight * 0.3;
+
+        canvas.width = sw;
+        canvas.height = sh;
+        ctx.filter = 'grayscale(100%) contrast(150%)';
+        ctx.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
+
+        const { data: { text } } = await worker.recognize(canvas);
+        const numbers = text.match(/\d+/g);
+
+        if (numbers) {
+          for (const num of numbers) {
+            if (startliste.has(num)) {
+              document.getElementById('bibOutput').textContent = `Startnummer #${num}`;
+              document.getElementById('nameOutput').textContent = startliste.get(num);
+              break;
+            }
+          }
+        }
+      }
+      setTimeout(scanLoop, 450);
+    }
+
+    init().catch(err => {
+      document.getElementById('status').textContent = 'Kamerafehler (HTTPS erforderlich): ' + err.message;
+    });
+  </script>
+</body>
+</html>
