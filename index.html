@@ -90,10 +90,13 @@
       box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
     }
     video {
+      position: absolute;
+      top: 50%;
+      left: 0;
       width: 100%;
-      height: 100%;
+      height: auto;
       display: block;
-      object-fit: contain;
+      transform: translateY(-50%);
     }
     .camera-lenses {
       position: absolute;
@@ -180,8 +183,6 @@
       <canvas id="overlayCanvas"></canvas>
       <div class="camera-lenses" id="cameraLenses" aria-label="Rückkamera auswählen"></div>
     </div>
-    <div class="status scan-hint">Das gesamte Kamerabild wird nach Startnummern durchsucht.</div>
-
     <section class="result-card" aria-live="polite">
       <div class="bib" id="bibOutput">Keine Nummer erkannt</div>
       <div class="name" id="nameOutput">—</div>
@@ -301,11 +302,8 @@
       overlay.height = Math.round(box.height);
       ctx.clearRect(0, 0, overlay.width, overlay.height);
 
-      const scale = Math.min(
-        overlay.width / canvasWidth,
-        overlay.height / canvasHeight
-      );
-      const offsetX = (overlay.width - canvasWidth * scale) / 2;
+      const scale = overlay.width / canvasWidth;
+      const offsetX = 0;
       const offsetY = (overlay.height - canvasHeight * scale) / 2;
       const matches = [];
 
@@ -400,6 +398,7 @@
       activeCameraDeviceId = stream.getVideoTracks()[0]?.getSettings().deviceId || deviceId;
       video.srcObject = stream;
       await video.play();
+      return stream.getVideoTracks()[0]?.getSettings() || null;
     }
 
     async function setupRearCameraButtons() {
@@ -408,7 +407,11 @@
       const rearDevices = devices.filter(device =>
         device.kind === 'videoinput' && isRearCamera(device)
       ).filter((device, index, list) =>
-        list.findIndex(candidate => candidate.deviceId === device.deviceId) === index
+        list.findIndex(candidate =>
+          candidate.deviceId === device.deviceId ||
+          (candidate.label && device.label &&
+            candidate.label.trim().toLowerCase() === device.label.trim().toLowerCase())
+        ) === index
       );
 
       container.replaceChildren();
@@ -424,10 +427,18 @@
         button.dataset.deviceId = device.deviceId;
 
         button.addEventListener('click', async () => {
-          container.querySelectorAll('.lens-button').forEach(item => item.classList.remove('active'));
-          button.classList.add('active');
           try {
-            await startCamera(device.deviceId);
+            const previousDeviceId = activeCameraStream?.getVideoTracks()[0]?.getSettings?.().deviceId;
+            const settings = await startCamera(device.deviceId);
+            const switchedDeviceId = settings?.deviceId;
+
+            if (device.deviceId !== previousDeviceId &&
+                switchedDeviceId === previousDeviceId) {
+              throw new Error('Der Browser liefert für diese Linse kein eigenes Kameragerät.');
+            }
+
+            container.querySelectorAll('.lens-button').forEach(item => item.classList.remove('active'));
+            button.classList.add('active');
           } catch (err) {
             document.getElementById('status').textContent = 'Kameralinse konnte nicht gewechselt werden: ' + err.message;
           }
@@ -503,11 +514,7 @@
             document.getElementById('bibOutput').textContent = `Startnummer #${matchedNumber}`;
             document.getElementById('nameOutput').textContent = startliste.get(matchedNumber);
             document.getElementById('ocrStatus').textContent = 'Nummer erkannt und in der Startliste gefunden.';
-          } else if (startliste.size) {
-            document.getElementById('bibOutput').textContent = 'Keine passende Nummer erkannt';
-            document.getElementById('nameOutput').textContent = '—';
-            document.getElementById('ocrStatus').textContent = 'OCR: keine Nummer aus der Startliste gefunden.';
-          } else {
+          } else if (!startliste.size) {
             document.getElementById('ocrStatus').textContent = 'Bitte zuerst die Startliste laden.';
           }
         } catch (err) {
