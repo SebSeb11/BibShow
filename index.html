@@ -404,54 +404,6 @@
 
     async function setupRearCameraButtons() {
       const container = document.getElementById('cameraLenses');
-      const track = activeCameraStream?.getVideoTracks()[0];
-      const capabilities = track?.getCapabilities?.();
-
-      if (capabilities?.zoom && Number.isFinite(capabilities.zoom.min) && Number.isFinite(capabilities.zoom.max)) {
-        const zoomMin = capabilities.zoom.min;
-        const zoomMax = capabilities.zoom.max;
-        const desiredLenses = [0.6, 1, 2, 3, 5];
-        const lenses = desiredLenses.filter(zoom =>
-          zoom >= zoomMin - 0.05 && zoom <= zoomMax + 0.05
-        );
-
-        container.replaceChildren();
-        if (lenses.length <= 1) return;
-
-        lenses.forEach(zoom => {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = 'lens-button';
-          button.textContent = zoom === 1 ? '1×' : `${zoom.toString().replace('.', ',')}×`;
-          button.title = `Zoom ${zoom}×`;
-          button.setAttribute('aria-label', `Kamera mit ${zoom}facher Vergrößerung`);
-
-          button.addEventListener('click', async () => {
-            try {
-              await track.applyConstraints({ zoom });
-              container.querySelectorAll('.lens-button').forEach(item => item.classList.remove('active'));
-              button.classList.add('active');
-            } catch (err) {
-              document.getElementById('status').textContent = 'Kameralinse konnte nicht gewechselt werden: ' + err.message;
-            }
-          });
-
-          container.appendChild(button);
-        });
-
-        let closest = lenses[0];
-        const currentZoom = track.getSettings?.().zoom;
-        if (Number.isFinite(currentZoom)) {
-          closest = lenses.reduce((best, zoom) =>
-            Math.abs(zoom - currentZoom) < Math.abs(best - currentZoom) ? zoom : best
-          );
-        }
-        [...container.querySelectorAll('.lens-button')].find((button, index) =>
-          index === lenses.indexOf(closest)
-        )?.classList.add('active');
-        return;
-      }
-
       const devices = await navigator.mediaDevices.enumerateDevices();
       const rearDevices = devices.filter(device =>
         device.kind === 'videoinput' && isRearCamera(device)
