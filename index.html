@@ -75,18 +75,61 @@
     .file-picker svg { width: 20px; height: 20px; flex: none; }
     .target-frame {
       position: absolute; top: 1%; left: 1%; width: 98%; height: 98%;
+      z-index: 3;
       border: 2px solid rgba(77, 239, 145, 0.88); border-radius: 14px;
+      pointer-events: none;
     }
     .camera-box {
       position: relative;
       width: 100%;
+      height: clamp(280px, 50vh, 620px);
       overflow: hidden;
       border: 1px solid #34463c;
       border-radius: 16px;
       background: #050807;
       box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
     }
-    video { width: 100%; display: block; }
+    video {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+    }
+    .camera-lenses {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      z-index: 4;
+      display: flex;
+      gap: 6px;
+    }
+    .camera-lenses:empty { display: none; }
+    .lens-button {
+      min-width: 34px;
+      height: 34px;
+      padding: 0 10px;
+      border: 1px solid rgba(232, 255, 240, 0.55);
+      border-radius: 999px;
+      background: rgba(5, 8, 7, 0.78);
+      color: #e8fff0;
+      font-size: 0.78rem;
+      font-weight: 750;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+    }
+    .lens-button.active {
+      border-color: #62e99b;
+      background: #24c875;
+      color: #07150d;
+    }
+    #overlayCanvas {
+      position: absolute;
+      inset: 0;
+      z-index: 2;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
     .result-card {
       display: flex;
       min-height: 130px;
@@ -134,13 +177,15 @@
     <div class="camera-box">
       <video id="video" autoplay playsinline></video>
       <div class="target-frame"></div>
+      <canvas id="overlayCanvas"></canvas>
+      <div class="camera-lenses" id="cameraLenses" aria-label="Rückkamera auswählen"></div>
     </div>
     <div class="status scan-hint">Das gesamte Kamerabild wird nach Startnummern durchsucht.</div>
 
     <section class="result-card" aria-live="polite">
       <div class="bib" id="bibOutput">Keine Nummer erkannt</div>
       <div class="name" id="nameOutput">—</div>
-      <div class="status" id="ocrStatus">OCR startet nach Kamerafreigabe.</div>
+      <div class="status" id="ocrStatus">OCR wartet auf eine geladene Startliste.</div>
     </section>
   </main>
 
@@ -149,6 +194,153 @@
   <script>
     let startliste = new Map();
     let worker = null;
+    let recognizing = false;
+    let activeCameraStream = null;
+    let activeCameraDeviceId = null;
+
+    function normalizeNumber(value) {
+      const digits = String(value).replace(/\D/g, '');
+      return digits.replace(/^0+(?=\d)/, '');
+    }
+
+    function levenshtein(a, b) {
+      const rows = b.length + 1;
+      const previous = Array.from({ length: rows }, (_, i) => i);
+
+      for (let i = 1; i <= a.length; i++) {
+        const current = [i];
+        for (let j = 1; j <= b.length; j++) {
+          current[j] = Math.min(
+            current[j - 1] + 1,
+            previous[j] + 1,
+            previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+          );
+        }
+        previous.splice(0, previous.length, ...current);
+      }
+
+      return previous[b.length];
+    }
+
+    function resolveCsvNumber(value) {
+      const normalized = normalizeNumber(value);
+      if (!normalized) return null;
+      if (startliste.has(normalized)) return normalized;
+
+      if (normalized.length < 3) return null;
+
+      const candidates = [...startliste.keys()].filter(csvNumber =>
+        Math.abs(csvNumber.length - normalized.length) <= 1 &&
+        levenshtein(csvNumber, normalized) <= 1
+      );
+
+      return candidates.length === 1 ? candidates[0] : null;
+    }
+
+    function prepareBinaryCanvas(sourceCanvas) {
+      const imageData = sourceCanvas
+        .getContext('2d')
+        .getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
+      const pixels = imageData.data;
+      const histogram = new Array(256).fill(0);
+
+      for (let i = 0; i < pixels.length; i += 4) {
+        const gray = Math.round(
+          pixels[i] * 0.299 +
+          pixels[i + 1] * 0.587 +
+          pixels[i + 2] * 0.114
+        );
+        histogram[gray]++;
+        pixels[i] = pixels[i + 1] = pixels[i + 2] = gray;
+      }
+
+      let total = sourceCanvas.width * sourceCanvas.height;
+      let sum = 0;
+      for (let i = 0; i < 256; i++) sum += i * histogram[i];
+
+      let sumB = 0;
+      let weightB = 0;
+      let weightF = 0;
+      let bestVariance = 0;
+      let threshold = 128;
+
+      for (let i = 0; i < 256; i++) {
+        weightB += histogram[i];
+        weightF = total - weightB;
+        if (!weightB || !weightF) continue;
+        sumB += i * histogram[i];
+        const meanB = sumB / weightB;
+        const meanF = (sum - sumB) / weightF;
+        const variance = weightB * weightF * (meanB - meanF) ** 2;
+        if (variance > bestVariance) {
+          bestVariance = variance;
+          threshold = i;
+        }
+      }
+
+      for (let i = 0; i < pixels.length; i += 4) {
+        const value = pixels[i] > threshold ? 255 : 0;
+        pixels[i] = pixels[i + 1] = pixels[i + 2] = value;
+      }
+
+      sourceCanvas.getContext('2d').putImageData(imageData, 0, 0);
+    }
+
+    function clearNumberMarkers() {
+      const overlay = document.getElementById('overlayCanvas');
+      const ctx = overlay.getContext('2d');
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+    }
+
+    function markNumbers(words, canvasWidth, canvasHeight) {
+      const overlay = document.getElementById('overlayCanvas');
+      const ctx = overlay.getContext('2d');
+      const box = overlay.getBoundingClientRect();
+
+      overlay.width = Math.round(box.width);
+      overlay.height = Math.round(box.height);
+      ctx.clearRect(0, 0, overlay.width, overlay.height);
+
+      const scale = Math.min(
+        overlay.width / canvasWidth,
+        overlay.height / canvasHeight
+      );
+      const offsetX = (overlay.width - canvasWidth * scale) / 2;
+      const offsetY = (overlay.height - canvasHeight * scale) / 2;
+      const matches = [];
+
+      for (const word of words || []) {
+        const matchedNumber = resolveCsvNumber(word.text);
+        if (!matchedNumber || !word.bbox) continue;
+
+        const left = offsetX + word.bbox.x0 * scale;
+        const top = offsetY + word.bbox.y0 * scale;
+        const width = (word.bbox.x1 - word.bbox.x0) * scale;
+        const height = (word.bbox.y1 - word.bbox.y0) * scale;
+
+        ctx.fillStyle = 'rgba(36, 200, 117, 0.18)';
+        ctx.strokeStyle = '#62e99b';
+        ctx.lineWidth = 3;
+        ctx.fillRect(left, top, width, height);
+        ctx.strokeRect(left, top, width, height);
+
+        ctx.fillStyle = '#07150d';
+        ctx.font = '700 16px Inter, sans-serif';
+        ctx.textBaseline = 'middle';
+        const label = `#${matchedNumber}`;
+        const labelWidth = ctx.measureText(label).width + 12;
+        const labelHeight = 24;
+        const labelTop = Math.max(0, top - labelHeight);
+        ctx.fillStyle = '#62e99b';
+        ctx.fillRect(left, labelTop, labelWidth, labelHeight);
+        ctx.fillStyle = '#07150d';
+        ctx.fillText(label, left + 6, labelTop + labelHeight / 2);
+
+        matches.push(matchedNumber);
+      }
+
+      return matches;
+    }
 
     // 1. CSV einlesen (unterstützt ; und , als Trennzeichen)
     document.getElementById('csvInput').addEventListener('change', async (e) => {
@@ -159,31 +351,105 @@
 
       text.split(/\r?\n/).forEach(line => {
         const parts = line.split(/[;,]/).map(s => s.trim().replace(/^"|"$/g, ''));
-        if (parts.length >= 2 && parts[0]) {
-          startliste.set(parts[0], parts.slice(1).join(' '));
+        const nummer = normalizeNumber(parts[0]);
+        if (parts.length >= 2 && nummer) {
+          startliste.set(nummer, parts.slice(1).join(' ').trim());
         }
       });
 
       document.getElementById('status').textContent = `${startliste.size} Teilnehmer lokal geladen.`;
+      document.getElementById('ocrStatus').textContent = startliste.size
+        ? 'OCR sucht nur nach Nummern aus der Startliste.'
+        : 'Keine gültigen nummerischen Einträge in der Startliste gefunden.';
     });
+
+    function isRearCamera(device) {
+      const label = (device.label || '').toLowerCase();
+      if (/front|facetime|user|vorder|selfie|obverse/i.test(label)) return false;
+      if (/back|rear|environment|rück|hinten|ultra|wide|tele|camera 1|kamera 1/i.test(label)) return true;
+
+      try {
+        const track = activeCameraStream?.getVideoTracks()[0];
+        if (track) {
+          const settings = track.getSettings();
+          if (settings.deviceId === device.deviceId && settings.facingMode === 'environment') return true;
+        }
+      } catch (_) {}
+
+      return true;
+    }
+
+    async function startCamera(deviceId = null) {
+      const video = document.getElementById('video');
+      const constraints = {
+        width: { ideal: 1920 },
+        height: { ideal: 1080 }
+      };
+      if (deviceId) {
+        constraints.deviceId = { exact: deviceId };
+      } else {
+        constraints.facingMode = { ideal: 'environment' };
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({ video: constraints });
+      if (activeCameraStream) {
+        activeCameraStream.getTracks().forEach(track => track.stop());
+      }
+
+      activeCameraStream = stream;
+      activeCameraDeviceId = stream.getVideoTracks()[0]?.getSettings().deviceId || deviceId;
+      video.srcObject = stream;
+      await video.play();
+    }
+
+    async function setupRearCameraButtons() {
+      const container = document.getElementById('cameraLenses');
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const rearDevices = devices.filter(device =>
+        device.kind === 'videoinput' && isRearCamera(device)
+      );
+
+      container.replaceChildren();
+
+      rearDevices.forEach((device, index) => {
+        const label = (device.label || '').trim();
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'lens-button';
+        button.textContent = label ? String(index + 1) : String(index + 1);
+        button.title = label || `Rückkamera ${index + 1}`;
+        button.setAttribute('aria-label', label || `Rückkamera ${index + 1}`);
+        button.dataset.deviceId = device.deviceId;
+
+        button.addEventListener('click', async () => {
+          container.querySelectorAll('.lens-button').forEach(item => item.classList.remove('active'));
+          button.classList.add('active');
+          try {
+            await startCamera(device.deviceId);
+          } catch (err) {
+            document.getElementById('status').textContent = 'Kameralinse konnte nicht gewechselt werden: ' + err.message;
+          }
+        });
+
+        if (device.deviceId === activeCameraDeviceId) button.classList.add('active');
+        container.appendChild(button);
+      });
+
+      if (rearDevices.length <= 1) container.replaceChildren();
+    }
 
     // 2. Kamera & OCR starten
     async function init() {
-      const video = document.getElementById('video');
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 }
-        }
-      });
-      video.srcObject = stream;
-      await video.play();
+      await startCamera();
+
+      await setupRearCameraButtons();
+      navigator.mediaDevices.addEventListener?.('devicechange', setupRearCameraButtons);
 
       worker = await Tesseract.createWorker('eng');
       await worker.setParameters({
         tessedit_char_whitelist: '0123456789',
-        tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT
+        tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT,
+        preserve_interword_spaces: '1'
       });
 
       scanLoop();
@@ -191,35 +457,70 @@
 
     // 3. Das gesamte Kamerabild nach Startnummern durchsuchen
     async function scanLoop() {
+      if (recognizing) {
+        setTimeout(scanLoop, 450);
+        return;
+      }
+
       const video = document.getElementById('video');
       const canvas = document.getElementById('canvas');
       const ctx = canvas.getContext('2d');
 
       if (video.readyState === video.HAVE_ENOUGH_DATA && worker) {
+        recognizing = true;
         const scale = Math.min(3, Math.max(1, 3200 / Math.max(video.videoWidth, video.videoHeight)));
 
         canvas.width = Math.round(video.videoWidth * scale);
         canvas.height = Math.round(video.videoHeight * scale);
         ctx.filter = 'grayscale(100%) contrast(180%)';
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        prepareBinaryCanvas(canvas);
 
-        const { data: { text } } = await worker.recognize(canvas);
-        const numbers = text.match(/\d+/g);
-        const matchedNumber = numbers?.find(num => startliste.has(num));
+        try {
+          await worker.setParameters({
+            tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT
+          });
+          let { data } = await worker.recognize(canvas);
+          let matchedNumbers = markNumbers(data.words, canvas.width, canvas.height);
 
-        if (matchedNumber) {
-          document.getElementById('bibOutput').textContent = `Startnummer #${matchedNumber}`;
-          document.getElementById('nameOutput').textContent = startliste.get(matchedNumber);
-          document.getElementById('ocrStatus').textContent = 'Nummer erkannt und in der Startliste gefunden.';
-        } else if (numbers?.length) {
-          const num = numbers[0];
-          document.getElementById('bibOutput').textContent = `Erkannte Nummer: #${num}`;
-          document.getElementById('nameOutput').textContent = startliste.size
-            ? 'Nicht in der Startliste gefunden'
-            : 'Bitte zuerst die Startliste laden';
-          document.getElementById('ocrStatus').textContent = `OCR hat gelesen: ${numbers.join(', ')}`;
-        } else {
-          document.getElementById('ocrStatus').textContent = 'OCR: keine Ziffern im Kamerabild gelesen.';
+          if (!matchedNumbers.length && startliste.size) {
+            ctx.filter = 'grayscale(100%) contrast(200%)';
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            await worker.setParameters({
+              tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK
+            });
+            const fallback = await worker.recognize(canvas);
+            data = fallback.data;
+            matchedNumbers = markNumbers(data.words, canvas.width, canvas.height);
+          }
+
+          const textNumbers = (data.text.match(/\d+/g) || [])
+            .map(resolveCsvNumber)
+            .concat(resolveCsvNumber(data.text.replace(/\D/g, '')))
+            .filter(Boolean);
+          const matchedNumber = matchedNumbers[0] || textNumbers[0];
+
+          if (!matchedNumbers.length) {
+            clearNumberMarkers();
+          }
+
+          if (matchedNumber) {
+            document.getElementById('bibOutput').textContent = `Startnummer #${matchedNumber}`;
+            document.getElementById('nameOutput').textContent = startliste.get(matchedNumber);
+            document.getElementById('ocrStatus').textContent = 'Nummer erkannt und in der Startliste gefunden.';
+          } else if (startliste.size) {
+            document.getElementById('bibOutput').textContent = 'Keine passende Nummer erkannt';
+            document.getElementById('nameOutput').textContent = '—';
+            document.getElementById('ocrStatus').textContent = 'OCR: keine Nummer aus der Startliste gefunden.';
+          } else {
+            document.getElementById('ocrStatus').textContent = 'Bitte zuerst die Startliste laden.';
+          }
+        } catch (err) {
+          clearNumberMarkers();
+          document.getElementById('ocrStatus').textContent = 'OCR-Fehler: ' + err.message;
+        } finally {
+          recognizing = false;
         }
       }
       setTimeout(scanLoop, 450);
