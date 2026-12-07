@@ -404,9 +404,59 @@
 
     async function setupRearCameraButtons() {
       const container = document.getElementById('cameraLenses');
+      const track = activeCameraStream?.getVideoTracks()[0];
+      const capabilities = track?.getCapabilities?.();
+
+      if (capabilities?.zoom && Number.isFinite(capabilities.zoom.min) && Number.isFinite(capabilities.zoom.max)) {
+        const zoomMin = capabilities.zoom.min;
+        const zoomMax = capabilities.zoom.max;
+        const desiredLenses = [0.6, 1, 2, 3, 5];
+        const lenses = desiredLenses.filter(zoom =>
+          zoom >= zoomMin - 0.05 && zoom <= zoomMax + 0.05
+        );
+
+        container.replaceChildren();
+        if (lenses.length <= 1) return;
+
+        lenses.forEach(zoom => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'lens-button';
+          button.textContent = zoom === 1 ? '1×' : `${zoom.toString().replace('.', ',')}×`;
+          button.title = `Zoom ${zoom}×`;
+          button.setAttribute('aria-label', `Kamera mit ${zoom}facher Vergrößerung`);
+
+          button.addEventListener('click', async () => {
+            try {
+              await track.applyConstraints({ zoom });
+              container.querySelectorAll('.lens-button').forEach(item => item.classList.remove('active'));
+              button.classList.add('active');
+            } catch (err) {
+              document.getElementById('status').textContent = 'Kameralinse konnte nicht gewechselt werden: ' + err.message;
+            }
+          });
+
+          container.appendChild(button);
+        });
+
+        let closest = lenses[0];
+        const currentZoom = track.getSettings?.().zoom;
+        if (Number.isFinite(currentZoom)) {
+          closest = lenses.reduce((best, zoom) =>
+            Math.abs(zoom - currentZoom) < Math.abs(best - currentZoom) ? zoom : best
+          );
+        }
+        [...container.querySelectorAll('.lens-button')].find((button, index) =>
+          index === lenses.indexOf(closest)
+        )?.classList.add('active');
+        return;
+      }
+
       const devices = await navigator.mediaDevices.enumerateDevices();
       const rearDevices = devices.filter(device =>
         device.kind === 'videoinput' && isRearCamera(device)
+      ).filter((device, index, list) =>
+        list.findIndex(candidate => candidate.deviceId === device.deviceId) === index
       );
 
       container.replaceChildren();
@@ -458,7 +508,7 @@
     // 3. Das gesamte Kamerabild nach Startnummern durchsuchen
     async function scanLoop() {
       if (recognizing) {
-        setTimeout(scanLoop, 450);
+        setTimeout(scanLoop, 250);
         return;
       }
 
@@ -468,7 +518,11 @@
 
       if (video.readyState === video.HAVE_ENOUGH_DATA && worker) {
         recognizing = true;
-        const scale = Math.min(3, Math.max(1, 3200 / Math.max(video.videoWidth, video.videoHeight)));
+        const ocrMaxEdge = 1400;
+        const scale = Math.min(
+          1.5,
+          ocrMaxEdge / Math.max(video.videoWidth, video.videoHeight)
+        );
 
         canvas.width = Math.round(video.videoWidth * scale);
         canvas.height = Math.round(video.videoHeight * scale);
@@ -482,18 +536,6 @@
           });
           let { data } = await worker.recognize(canvas);
           let matchedNumbers = markNumbers(data.words, canvas.width, canvas.height);
-
-          if (!matchedNumbers.length && startliste.size) {
-            ctx.filter = 'grayscale(100%) contrast(200%)';
-            ctx.clearRect(0, 0, canvas.width, canvas.height);
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            await worker.setParameters({
-              tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK
-            });
-            const fallback = await worker.recognize(canvas);
-            data = fallback.data;
-            matchedNumbers = markNumbers(data.words, canvas.width, canvas.height);
-          }
 
           const textNumbers = (data.text.match(/\d+/g) || [])
             .map(resolveCsvNumber)
@@ -523,7 +565,7 @@
           recognizing = false;
         }
       }
-      setTimeout(scanLoop, 450);
+      setTimeout(scanLoop, 250);
     }
 
     init().catch(err => {
